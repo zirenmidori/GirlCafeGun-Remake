@@ -247,10 +247,6 @@ interface ConnectionContext {
     { response: unknown; notifications: CafeNotification[]; expiresAt: number }
   >;
   houseResponses: Map<string, { response: Buffer; expiresAt: number }>;
-  settlementResponses: Map<
-    string,
-    { response: Record<string, unknown>; expiresAt: number }
-  >;
   activeChapter: {
     chapter: number;
     index: number;
@@ -268,6 +264,19 @@ interface ConnectionContext {
     response: Record<string, unknown>;
   } | null;
 }
+
+/**
+ * Chapter results already answered, per account. They live in the gateway, not
+ * on the socket: the client keeps a result sent through DoSettle until a
+ * DoSettle reply arrives and sends it again later, also from a new socket after
+ * a reconnect. Such a resend (the same payload, battle stats included) gets the
+ * first reply back instead of a second payout. A server restart clears them.
+ * Bounty results stay per socket: their key holds no battle stats.
+ */
+type ChapterSettlements = Map<
+  string,
+  { response: Record<string, unknown>; expiresAt: number }
+>;
 
 interface HexPreview {
   hex: string;
@@ -791,6 +800,16 @@ export function createGatewayServer({
       roomCloseSeconds: config.pvp.roomCloseSeconds,
     });
 
+  const chapterSettlements = new Map<string, ChapterSettlements>();
+  const chapterSettlementsOf = (account: string): ChapterSettlements => {
+    let settlements = chapterSettlements.get(account);
+    if (!settlements) {
+      settlements = new Map();
+      chapterSettlements.set(account, settlements);
+    }
+    return settlements;
+  };
+
   function encodePvpTeamRaw(session: PvpSession): Buffer {
     const team = session.team;
     return makePvpTeam({
@@ -828,7 +847,6 @@ export function createGatewayServer({
       cafeResponses: new Map(),
       petResponses: new Map(),
       houseResponses: new Map(),
-      settlementResponses: new Map(),
       activeChapter: null,
       activeBounty: null,
       lastBountySettlement: null,
@@ -838,6 +856,22 @@ export function createGatewayServer({
     let loggedIn = false;
     let mailDate: string | null = null;
     let mailResetTimer: ReturnType<typeof setTimeout> | undefined;
+    // Pushes that PVP_APPLY_BEGIN_MATCH_REQ schedules for this socket. END_MATCH,
+    // EXIT_TEAM and the close of the socket cancel them, so a cancelled match
+    // gets no team data and no fight connect.
+    const pvpMatchTimers = new Set<ReturnType<typeof setTimeout>>();
+    function schedulePvpMatchPush(push: () => void, delayMs: number): void {
+      const timer = setTimeout(() => {
+        pvpMatchTimers.delete(timer);
+        if (socket.destroyed) return;
+        push();
+      }, delayMs);
+      pvpMatchTimers.add(timer);
+    }
+    function cancelPvpMatchPushes(): void {
+      for (const timer of pvpMatchTimers) clearTimeout(timer);
+      pvpMatchTimers.clear();
+    }
     logger.info("gateway.connected", { peer });
 
     function send(
@@ -4485,7 +4519,7 @@ export function createGatewayServer({
             // replays of the same level produce different stats and must
             // settle normally.
             const settlementKey = JSON.stringify(chapterCall.parameters);
-            const cached = context.settlementResponses.get(settlementKey);
+            const cached = chapterSettlementsOf(context.account).get(settlementKey);
             if (cached && cached.expiresAt > Date.now() && !context.activeChapter) {
               send(
                 COMMAND.NTF_S2C_CALL,
@@ -4639,7 +4673,7 @@ export function createGatewayServer({
               },
             };
             context.activeChapter = null;
-            context.settlementResponses.set(settlementKey, {
+            chapterSettlementsOf(context.account).set(settlementKey, {
               response,
               expiresAt: Date.now() + SETTLEMENT_CACHE_TTL_MS,
             });
@@ -5513,22 +5547,21 @@ export function createGatewayServer({
           packet.serial,
           makePvpBeginMatchResponse({ mapId: request.mapId, roleId, ret: 0 }),
         );
-        setTimeout(() => {
-          if (socket.destroyed) return;
+        schedulePvpMatchPush(() => {
           send(
             COMMAND.PVP_NOTIFY_TEAM_DATA,
             0,
             makePvpNotifyTeamData(roleId, encodePvpTeamRaw(session)),
           );
         }, 500);
-        setTimeout(() => {
-          if (socket.destroyed) return;
+        schedulePvpMatchPush(() => {
           sendPvpFightConnect(session, roleId);
         }, 1500);
         return;
       }
 
       if (packet.command === COMMAND.PVP_APPLY_END_MATCH_REQ) {
+        cancelPvpMatchPushes();
         const roleId = context.player?.roleId ?? 0;
         send(
           COMMAND.PVP_APPLY_END_MATCH_RSP,
@@ -5603,6 +5636,7 @@ export function createGatewayServer({
       }
 
       if (packet.command === COMMAND.PVP_APPLY_EXIT_TEAM_REQ) {
+        cancelPvpMatchPushes();
         const roleId = context.player?.roleId ?? 0;
         pvpSessions.exitTeam(roleId);
         send(
@@ -5764,6 +5798,7 @@ export function createGatewayServer({
     socket.on("end", () => logger.info("gateway.ended", { peer }));
     socket.on("close", () => {
       clearTimeout(mailResetTimer);
+      cancelPvpMatchPushes();
       const roleId = context.player?.roleId;
       if (roleId !== undefined && pvpSessions.exitTeam(roleId)) {
         logger.info("pvp.session.closed_with_connection", { peer, roleId });
