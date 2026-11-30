@@ -2,7 +2,14 @@ import { createHash, randomUUID } from "node:crypto";
 import { createServer, type Server, type Socket } from "node:net";
 
 import type { AppConfig } from "../config.js";
-import { makeBackgroundLuaResponse } from "../game-data/background-lua-data.js";
+import {
+  LUA_COMMAND_RANDOM_EVENT,
+  makeBackgroundLuaResponse,
+} from "../game-data/background-lua-data.js";
+import {
+  LUA_COMMAND_RANDOM_EVENT_COMPLETE,
+  randomEventMessage,
+} from "../game-data/random-event-data.js";
 import {
   LUA_COMMAND_CHANGE_BACKGROUND,
   LUA_COMMAND_CHANGE_DECORATE,
@@ -103,9 +110,16 @@ import { costumePack } from "../game-data/costume-shop-data.js";
 import { getPhoneLetterDefinition } from "../game-data/phone-message-data.js";
 import { PvpSessionManager, type PvpSession } from "../game-data/pvp-session.js";
 import { buildPvpEquipSolution } from "../game-data/pvp-solution.js";
-import { cafeRoomGirls } from "../game-data/cafe-runtime.js";
+import { cafeRoomGirls, cafeComfort } from "../game-data/cafe-runtime.js";
+import { CafeCatalog } from "../game-data/cafe-catalog.js";
+import {
+  buildNpcCafe,
+  isNpcCafeRoleId,
+  NPC_CAFE_ROLE_IDS,
+} from "../game-data/npc-cafe-data.js";
 import {
   parseHouseInfoRequest,
+  parseOtherHouseInfoRequest,
   parseUpdateHouseRequest,
   parseAddFurnitureRequest,
   parseAddHouseThemeRequest,
@@ -156,6 +170,8 @@ import {
   makeFormationUpdateNotification,
   makeGirlUpdateNotification,
   makeHouseInfoResponse,
+  makeHouseRandomResponse,
+  makeOtherHouseInfoResponse,
   makeUpdateHouseResponse,
   makeAddFurnitureResponse,
   makeAddHouseThemeResponse,
@@ -1561,11 +1577,71 @@ export function createGatewayServer({
       }
 
       if (packet.command === COMMAND.HOUSE_RANDOM_REQ) {
-        send(COMMAND.HOUSE_RANDOM_RSP, packet.serial);
+        send(
+          COMMAND.HOUSE_RANDOM_RSP,
+          packet.serial,
+          makeHouseRandomResponse(NPC_CAFE_ROLE_IDS),
+        );
         logger.info("house.random.response", {
           peer,
           account: context.account,
-          roleCount: 0,
+          roleCount: NPC_CAFE_ROLE_IDS.length,
+        });
+        return;
+      }
+
+      if (packet.command === COMMAND.HOUSE_OTHER_REQ) {
+        const own = players.get(context.account);
+        let roleId: number;
+        try {
+          ({ roleId } = parseOtherHouseInfoRequest(packet.payload));
+        } catch (error) {
+          logger.warn("house.other.ignored", {
+            account: context.account,
+            roleId: undefined,
+            reason: error instanceof Error ? error.message : String(error),
+          });
+          return;
+        }
+        if (!own) {
+          logger.warn("house.other.ignored", {
+            account: context.account,
+            roleId,
+            reason: "Unauthenticated house request",
+          });
+          return;
+        }
+        if (roleId === own.roleId) {
+          logger.warn("house.other.ignored", {
+            account: context.account,
+            roleId,
+            reason: "Own house",
+          });
+          return;
+        }
+        if (!isNpcCafeRoleId(roleId)) {
+          logger.warn("house.other.ignored", {
+            account: context.account,
+            roleId,
+            reason: "Not an NPC café",
+          });
+          return;
+        }
+        const built = buildNpcCafe(
+          roleId,
+          own,
+          Date.now(),
+          cafeComfort(own, CafeCatalog.loadDefault()),
+        );
+        send(
+          COMMAND.HOUSE_OTHER_RSP,
+          packet.serial,
+          makeOtherHouseInfoResponse(roleId, built.roleName, built.house, built.cafe),
+        );
+        logger.info("house.other.response", {
+          account: context.account,
+          roleId,
+          furnitureCount: built.house.furniture.length,
         });
         return;
       }
@@ -3408,6 +3484,70 @@ export function createGatewayServer({
             feature: "main_ornament",
             ...(result.ok ? { changed: result.changed } : { reason: result.reason }),
           });
+          return;
+        }
+        if (luaCommand === LUA_COMMAND_RANDOM_EVENT) {
+          const row = await players.requestRandomEvent(context.account);
+          send(
+            COMMAND.NTF_S2C_CALL,
+            0,
+            makeServerLuaCall("LuaCall", {
+              sCmd: LUA_COMMAND_RANDOM_EVENT,
+              tbParam: row ? { random_event_ID: randomEventMessage(row) } : {},
+            }),
+          );
+          logger.info("lua.callback", {
+            peer,
+            account: context.account,
+            command: LUA_COMMAND_RANDOM_EVENT,
+            feature: "random_event.offer",
+            randomEventId: row?.id ?? null,
+          });
+          return;
+        }
+        if (luaCommand === LUA_COMMAND_RANDOM_EVENT_COMPLETE) {
+          const result = await players.completeRandomEvent(context.account);
+          if (result) {
+            if (result.updatedItems.length > 0)
+              send(
+                COMMAND.ITEM_UPDATE_NTF,
+                0,
+                makeItemUpdateNotification(result.updatedItems),
+              );
+            for (const money of result.updatedMoney)
+              send(COMMAND.MONEY_UPDATE_NTF, 0, makeMoneyUpdateNotification(money));
+            send(
+              COMMAND.NTF_S2C_CALL,
+              0,
+              makeServerLuaCall("LuaCall", {
+                sCmd: LUA_COMMAND_RANDOM_EVENT_COMPLETE,
+                tbParam: { ret: true },
+              }),
+            );
+            logger.info("lua.callback", {
+              peer,
+              account: context.account,
+              command: LUA_COMMAND_RANDOM_EVENT_COMPLETE,
+              feature: "random_event.complete",
+              randomEventId: result.row.id,
+            });
+          } else {
+            send(
+              COMMAND.NTF_S2C_CALL,
+              0,
+              makeServerLuaCall("LuaCall", {
+                sCmd: LUA_COMMAND_RANDOM_EVENT_COMPLETE,
+                tbParam: { ret: false },
+              }),
+            );
+            logger.info("lua.callback", {
+              peer,
+              account: context.account,
+              command: LUA_COMMAND_RANDOM_EVENT_COMPLETE,
+              feature: "random_event.complete",
+              randomEventId: null,
+            });
+          }
           return;
         }
         const backgroundResponse = makeBackgroundLuaResponse(
